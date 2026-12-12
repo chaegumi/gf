@@ -247,8 +247,8 @@ func (s *Server) Start() error {
 		}
 	}
 
-	// If this is a child process, it then notifies its parent exit.
-	if gproc.IsChild() {
+	// If this is a child process forked by the graceful reload feature, it then notifies its parent exit.
+	if shouldNotifyParentProcess() {
 		var gracefulTimeout = time.Duration(s.config.GracefulTimeout) * time.Second
 		gtimer.SetTimeout(ctx, gracefulTimeout, func(ctx context.Context) {
 			intlog.Printf(
@@ -256,7 +256,7 @@ func (s *Server) Start() error {
 				`pid[%d]: notice parent server graceful shuttingdown, ppid: %d`,
 				gproc.Pid(), gproc.PPid(),
 			)
-			if err := gproc.Send(gproc.PPid(), []byte("exit"), adminGProcCommGroup); err != nil {
+			if err := gproc.Send(gproc.PPid(), []byte(gprocMessageExit), adminGProcCommGroup); err != nil {
 				intlog.Errorf(ctx, `server error in process communication: %+v`, err)
 			}
 		})
@@ -266,6 +266,16 @@ func (s *Server) Start() error {
 	s.doRouterMapDump()
 
 	return nil
+}
+
+// shouldNotifyParentProcess checks and returns whether current child process should notify its
+// parent process to shutdown after the server starts.
+// Note that the notification is only necessary for the graceful reload feature, which forks a
+// child process to take over the server. A plain child process, eg: started by command "gf run",
+// should not do this; otherwise the notification creates the process communication folder in
+// system temporary directory unexpectedly, which confuses users.
+func shouldNotifyParentProcess() bool {
+	return gracefulEnabled && gproc.IsChild()
 }
 
 func (s *Server) getLocalListenedAddress() string {
@@ -476,7 +486,7 @@ func Wait() {
 	<-allShutdownChan
 
 	// Remove plugins.
-	serverMapping.Iterator(func(k string, v *Server) bool {
+	for _, v := range serverMapping.Iterator {
 		if len(v.plugins) > 0 {
 			for _, p := range v.plugins {
 				intlog.Printf(ctx, `remove plugin: %s`, p.Name())
@@ -485,8 +495,7 @@ func Wait() {
 				}
 			}
 		}
-		return true
-	})
+	}
 	glog.Infof(ctx, "pid[%d]: all servers shutdown", gproc.Pid())
 }
 
@@ -508,7 +517,7 @@ func (s *Server) startServer(fdMap listenerFdMap) {
 		}
 		httpsEnabled = len(s.config.HTTPSAddr) > 0
 		var array []string
-		if v, ok := fdMap["https"]; ok && len(v) > 0 {
+		if v, ok := fdMap[schemeHttps]; ok && len(v) > 0 {
 			array = strings.Split(v, ",")
 		} else {
 			array = strings.Split(s.config.HTTPSAddr, ",")
@@ -543,7 +552,7 @@ func (s *Server) startServer(fdMap listenerFdMap) {
 		s.config.Address = defaultHttpAddr
 	}
 	var array []string
-	if v, ok := fdMap["http"]; ok && len(v) > 0 {
+	if v, ok := fdMap[schemeHttp]; ok && len(v) > 0 {
 		array = gstr.SplitAndTrim(v, ",")
 	} else {
 		array = gstr.SplitAndTrim(s.config.Address, ",")
@@ -627,24 +636,24 @@ func (s *Server) Status() ServerStatus {
 }
 
 // getListenerFdMap retrieves and returns the socket file descriptors.
-// The key of the returned map is "http" and "https".
+// The key of the returned map is schemeHttp or schemeHttps.
 func (s *Server) getListenerFdMap() map[string]string {
 	m := map[string]string{
-		"https": "",
-		"http":  "",
+		schemeHttps: "",
+		schemeHttp:  "",
 	}
 	for _, v := range s.servers {
 		str := v.GetAddress() + "#" + gconv.String(v.Fd()) + ","
 		if v.IsHttps() {
-			if len(m["https"]) > 0 {
-				m["https"] += ","
+			if len(m[schemeHttps]) > 0 {
+				m[schemeHttps] += ","
 			}
-			m["https"] += str
+			m[schemeHttps] += str
 		} else {
-			if len(m["http"]) > 0 {
-				m["http"] += ","
+			if len(m[schemeHttp]) > 0 {
+				m[schemeHttp] += ","
 			}
-			m["http"] += str
+			m[schemeHttp] += str
 		}
 	}
 	return m
